@@ -2,6 +2,11 @@
 
 ## NEXT - TBD
 
+- `--sort datetime-text` did not recognize a datetime when text came after it on the same line, so
+  those lines were sorted as plain text. Now the datetime is parsed, and lines with the same
+  datetime are sorted by the text after it. Note that a date the parser does not recognize, like
+  `2019-8-27`, is still not a datetime, so a line starting with one now sorts after the lines that
+  start with a recognized datetime.
 - `--sort datetime-text` gave a date with no time the current time of day in the local time zone.
   This made two copies of the same date compare as unequal, so `--check --reverse` could reject a
   file with a repeated date. Now a date with no time is midnight UTC. A time with no date, or a year

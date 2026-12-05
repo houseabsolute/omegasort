@@ -172,9 +172,19 @@ impl Comparer for DatetimeTextComparer {
         let dt2 = Self::datetime_from_str(str2);
 
         match (dt1, dt2) {
-            (Some(dt1), Some(dt2)) => {
-                debug!("Both strings match the datetime regex: `{dt1}` <=> `{dt2}`");
-                Ok(dt1.cmp(&dt2))
+            (Some((dt1, rest1)), Some((dt2, rest2))) => {
+                debug!("Both strings start with a valid datetime: `{dt1}` <=> `{dt2}`");
+                let ord = dt1.cmp(&dt2);
+                if ord != Ordering::Equal {
+                    return Ok(ord);
+                }
+                debug!("  The datetimes are equal so the comparison will look at the rest of each string");
+                Ok(compare_two_strings(
+                    self.collator.as_ref(),
+                    self.case_insensitive,
+                    rest1,
+                    rest2,
+                ))
             }
             (Some(_), None) => {
                 debug!("  Only the left side has a valid datetime ");
@@ -205,18 +215,19 @@ impl DatetimeTextComparer {
         }
     }
 
-    /// Returns the datetime a line holds, or `None` if it does not hold one.
+    /// Returns the datetime a line starts with and the text after it, or `None` if the line does
+    /// not start with a datetime.
     ///
     /// A date with no time zone is taken as UTC and a date with no time as midnight. Left to itself
     /// the parser uses the local time zone and the current time of day, which makes the order
     /// depend on the machine and on the moment each line is parsed, so two copies of one date would
     /// not even compare as equal.
-    fn datetime_from_str(str: &str) -> Option<DateTime<Utc>> {
+    fn datetime_from_str(str: &str) -> Option<(DateTime<Utc>, &str)> {
         let datetime_text_re = regex!(
             r#"(?x)
             \A
             (?P<datetime>\d\S+)
-            (?:\s*|\z)
+            (?:\s+(?P<rest>.*))?
             \z
         "#
         );
@@ -238,7 +249,10 @@ impl DatetimeTextComparer {
         if partial_date_re.is_match(dt_text) {
             return None;
         }
-        dateparser::parse_with(dt_text, &Utc, NaiveTime::MIN).ok()
+        let rest = caps.name("rest").map_or("", |r| r.as_str());
+        dateparser::parse_with(dt_text, &Utc, NaiveTime::MIN)
+            .ok()
+            .map(|dt| (dt, rest))
     }
 }
 
@@ -639,6 +653,31 @@ mod test {
         }
     }
 
+    // The `+02:00` line is an hour earlier than the `Z` line, which sorting by text alone gets
+    // backwards. So these only come out right if the datetime is parsed even though text follows
+    // it.
+    #[test]
+    fn datetime_text_comparer_parses_a_datetime_that_has_text_after_it() {
+        let dtc = datetime_text_comparer_without_locale();
+        assert_eq!(
+            dtc.cmp("2019-02-01T10:00:00+02:00 a", "2019-02-01T09:00:00Z a")
+                .unwrap(),
+            Ordering::Less,
+        );
+    }
+
+    // These two are the same instant, so the text after them decides. Comparing the whole lines as
+    // text would put the `08:00` line first instead.
+    #[test]
+    fn datetime_text_comparer_sorts_equal_datetimes_by_the_text_after_them() {
+        let dtc = datetime_text_comparer_without_locale();
+        assert_eq!(
+            dtc.cmp("2019-02-01T08:00:00Z b", "2019-02-01T10:00:00+02:00 a")
+                .unwrap(),
+            Ordering::Greater,
+        );
+    }
+
     // A date with no time used to get the time of day at the moment it was parsed, so two copies
     // of the same date compared as unequal, and which one came first depended on which was parsed
     // first.
@@ -663,9 +702,12 @@ mod test {
     // The parser fills in today's date for a time with no date, and today's day for a year and
     // month with no day. Taking those as datetimes would make the order change from one day to the
     // next, so they are lines without a datetime, which sort after lines with one.
-    #[test_case("12:30", "2030-01-01" ; "a time with no date")]
-    #[test_case("2021-02", "2030-01-01" ; "a year and month with no day")]
-    #[test_case("2021.02", "2030-01-01" ; "a year and month with a dot")]
+    #[test_case("12:30 b", "2030-01-01 a" ; "a time with no date")]
+    #[test_case("12:30:00 +02:00 b", "2030-01-01 a" ; "a time and time zone with no date")]
+    #[test_case("2021-02 b", "2030-01-01 a" ; "a year and month with no day")]
+    #[test_case("2021.02 b", "2030-01-01 a" ; "a year and month with a dot")]
+    // The parser does not recognize this, so it is not a datetime either.
+    #[test_case("2017-1-12 b", "2030-01-01 a" ; "a date with no zero padding")]
     fn datetime_text_comparer_does_not_take_a_partial_date_as_a_datetime(str1: &str, str2: &str) {
         let dtc = datetime_text_comparer_without_locale();
         assert_eq!(dtc.cmp(str1, str2).unwrap(), Ordering::Greater);
@@ -967,42 +1009,42 @@ false
     const DATETIME_TEXT_TEST_CASES: &str = r"
 datetime ASCII text with no locale
 ----
-2017-1-12 hello
+2017-01-12 hello
 2014-05-07 foo
 2018-12-30 bar
 2014-05-07 FUN
 ----
 2014-05-07 FUN
 2014-05-07 foo
-2017-1-12 hello
+2017-01-12 hello
 2018-12-30 bar
 ----
 false
 ====
 datetime ASCII text with no locale, case-insensitive
 ----
-2017-1-12 hello
+2017-01-12 hello
 2014-05-07 foo
 2018-12-30 bar
 2014-05-07 FUN
 ----
 2014-05-07 foo
 2014-05-07 FUN
-2017-1-12 hello
+2017-01-12 hello
 2018-12-30 bar
 ----
 true
 ====
 datetime ASCII text with de-DE locale
 ----
-2017-1-12 hello
+2017-01-12 hello
 2014-05-07 zoo
 2018-12-30 bar
 2014-05-07 öoo
 ----
 2014-05-07 öoo
 2014-05-07 zoo
-2017-1-12 hello
+2017-01-12 hello
 2018-12-30 bar
 ----
 false
@@ -1011,14 +1053,14 @@ de-DE
 ====
 datetime ASCII text with sv-SE locale
 ----
-2017-1-12 hello
+2017-01-12 hello
 2014-05-07 zoo
 2018-12-30 bar
 2014-05-07 öoo
 ----
 2014-05-07 zoo
 2014-05-07 öoo
-2017-1-12 hello
+2017-01-12 hello
 2018-12-30 bar
 ----
 false
@@ -1027,13 +1069,13 @@ sv-SE
 ====
 mixed datetime and non-datetime
 ----
-2017-1-12 hello
+2017-01-12 hello
 no dt
 also none
 1973-01-01 and
 ----
 1973-01-01 and
-2017-1-12 hello
+2017-01-12 hello
 also none
 no dt
 ----

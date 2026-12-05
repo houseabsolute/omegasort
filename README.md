@@ -96,8 +96,14 @@ Lines should not have any leading space before the datetime.
 
 A date without a time, like "2019-08-27", is treated as midnight UTC.
 
-A time without a date, or a year and month without a day, is not treated as a datetime. A line that
-starts with one of these is sorted as a line without a datetime.
+A time without a date, or a year and month without a day, is not treated as a datetime. Neither is a
+date that is not in a format the parser recognizes, like "2019-8-27". A line that starts with one of
+these is sorted as a line without a datetime.
+
+The lines will be sorted by datetime first. If two lines have the same datetime they will be sorted
+by the text after it, as above.
+
+Lines without datetimes always sort after lines with datetimes.
 
 This sorting method accepts the `--locale`, `--case-insensitive`, and `--reverse` flags.
 
