@@ -88,17 +88,75 @@ This sorting method accepts the `--locale`, `--case-insensitive`, and `--reverse
 
 ### Datetime (`--sort datetime-text`)
 
-This sorting method assumes that each line starts with a date or datetime, without any space in it.
-That means that a string with both a date _and_ a time needs to be in RFC 3339 format with a time
-zone, like "2019-08-27T19:13:16Z" or "2019-08-27T19:13:16+02:00".
+This sorting method assumes that each line starts with a date or datetime. It recognizes these
+formats:
+
+- **ISO 8601 and RFC 3339.** A date, optionally followed by a time and then an offset or time zone
+  name.
+  - The date is `YYYY-MM-DD`, or `YYYYMMDD` with no dashes.
+  - The time comes after a `T` or after whitespace. It is `HH:MM`, optionally followed by `:SS` and
+    then up to 9 digits of fractional seconds, like `19:13:16.123`. After a `T`, the time can also
+    be just the hour, like `T19`, or have no colons, like `T191316`.
+  - The offset comes after the time. It is either `Z` for UTC, or `+` or `-` followed by the hours
+    and minutes ahead of or behind UTC. The hours and minutes can be written `HH:MM` or `HHMM`, like
+    `-05:00` or `+0530`. When the minutes are zero, they can be left off, like `-05`. There can be
+    whitespace before a `+` or `-` offset, like `19:13:16 +0200`, but then the minutes cannot be
+    left off.
+  - The time zone name comes in square brackets after the time or offset, like `[America/Chicago]`.
+- **Dates with the year first.** A 4-digit year, then the month, then the day, separated by `-`,
+  `/`, or `.`. The month and day can have one or two digits. These dates cannot have a time after
+  them.
+- **RFC 2822.** The format used in email headers. The day of the week is optional, but if it is
+  there, it must match the date. The datetime must end with an offset like `+0200` or one of the
+  time zone names `UT`, `UTC`, `GMT`, `EST`, `EDT`, `CST`, `CDT`, `MST`, `MDT`, `PST`, or `PDT`. No
+  other time zone names or letters are recognized.
+
+These examples show how each format is read. Every one of them is the same instant, 19:13:16 UTC on
+August 27, 2019, except for the dates with no time, which are midnight UTC on that day.
+
+| Line starts with                             | Notes                                       |
+| -------------------------------------------- | ------------------------------------------- |
+| `2019-08-27T19:13:16Z`                       |                                             |
+| `2019-08-27T21:13:16+02:00`                  |                                             |
+| `2019-08-27T21:13:16+0200`                   |                                             |
+| `2019-08-27 21:13:16 +0200`                  | Whitespace before the offset                |
+| `2019-08-27T19:13:16`                        | No offset, so it is UTC                     |
+| `2019-08-27 19:13:16`                        | Whitespace instead of `T`                   |
+| `2019-08-27T19:13:16.000Z`                   | Fractional seconds                          |
+| `2019-08-27T14:13:16[America/Chicago]`       | Time zone name                              |
+| `2019-08-27T14:13:16-05:00[America/Chicago]` | Offset and time zone name, which must agree |
+| `20190827T191316Z`                           | No dashes or colons                         |
+| `Tue, 27 Aug 2019 19:13:16 +0000`            | RFC 2822                                    |
+| `27 Aug 2019 21:13:16 +0200`                 | RFC 2822 with no day of the week            |
+| `2019-08-27`, `20190827`                     | Date only, so it is midnight UTC            |
+| `2019-8-27`, `2019/08/27`, `2019.8.27`       | Date only, so it is midnight UTC            |
+
+These are not recognized as datetimes, so a line that starts with one of them is sorted as a line
+without a datetime:
+
+| Line starts with                                      | Why                                    |
+| ----------------------------------------------------- | -------------------------------------- |
+| `19:13:16`                                            | No date                                |
+| `2019-08`                                             | No day                                 |
+| `8/27/2019`, `27.8.2019`                              | The year is not first                  |
+| `2019-08-27T19:13:16+09:00[America/Chicago]`          | The offset and time zone name disagree |
+| `Wed, 27 Aug 2019 19:13:16 +0000`                     | August 27, 2019 was a Tuesday          |
+| `27 Aug 2019 19:13:16 Z`, `27 Aug 2019 19:13:16 CEST` | Not an offset or a known zone name     |
+| `1566933196`                                          | Unix timestamps are not recognized     |
+
+In some lines, only part of the text at the start is read as the datetime, and the rest is part of
+the text after it:
+
+| Line starts with                    | Read as the datetime                |
+| ----------------------------------- | ----------------------------------- |
+| `2019-08-27T19:13:16 -05`           | `2019-08-27T19:13:16`, which is UTC |
+| `2019-08-27T19:13:16Z +0200`        | `2019-08-27T19:13:16Z`              |
+| `27 Aug 2019 21:13:16 +0200 (CEST)` | `27 Aug 2019 21:13:16 +0200`        |
+| `2019-08-27 19`                     | `2019-08-27`                        |
+| `2019-08-27 7:13`                   | `2019-08-27`                        |
+| `2019/08/27 19:13:16`               | `2019/08/27`                        |
 
 Lines should not have any leading space before the datetime.
-
-A date without a time, like "2019-08-27", is treated as midnight UTC.
-
-A time without a date, or a year and month without a day, is not treated as a datetime. Neither is a
-date that is not in a format the parser recognizes, like "2019-8-27". A line that starts with one of
-these is sorted as a line without a datetime.
 
 The lines will be sorted by datetime first. If two lines have the same datetime they will be sorted
 by the text after it, as above.
