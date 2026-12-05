@@ -31,6 +31,11 @@
   and `--check` always passed. Now its lines are split on `\r`. The exception is `--sort gitignore`,
   which never reorders such a file, because git reads it as a single pattern.
 - `--sort ip` could not parse an IPv4-mapped IPv6 address like `::ffff:1.2.3.4`.
+- Fixed several places where the docs did not match the code. The file argument is required, not
+  optional. `--comment-prefix` ignores leading whitespace before the prefix. And `--check` also
+  fails on duplicate lines with `--unique`, and on empty lines that are not followed by a comment.
+  The `--sort datetime-text` docs also gave an example datetime with no time zone, which the parser
+  does not recognize.
 
 ## 0.2.1 - 2026-09-07
 

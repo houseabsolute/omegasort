@@ -41,9 +41,10 @@ struct Cli {
     /// Make the file contents unique, or check that they're unique when used with --check.
     #[arg(short, long)]
     unique: bool,
-    /// A string that precedes comments. If this is set, comments starting
-    /// with this string will be preserved and come before the same line in
-    /// the sorted output. If the comment is preceded by an empty line, that
+    /// A string that precedes comments. If this is set, lines starting with
+    /// this string, ignoring any leading whitespace, are treated as comments.
+    /// Comments will be preserved and come before the same line in the sorted
+    /// output. If the comment is preceded by an empty line, that
     /// empty line will also be preserved, unless the comment is the first
     /// thing in the file. If the --unique flag is also set then only the
     /// comment from the first instance of a repeated line will be
@@ -69,7 +70,8 @@ struct Cli {
     #[arg(long, group = "output")]
     stdout: bool,
     /// Check that the file is sorted instead of sorting it. If it is not
-    /// sorted (or not unique if --unique is given) the exit status will be 1.
+    /// sorted, has duplicate lines when used with --unique, or has empty lines
+    /// that are not followed by a comment, the exit status will be 1.
     #[arg(long, group = "output")]
     check: bool,
     /// The file to sort.
@@ -198,10 +200,6 @@ impl Cli {
                 "you cannot set a comment prefix when sorting {:?}, because comments are part of the format and are always left where they are",
                 self.sort,
             ));
-        }
-
-        if self.in_place && self.check {
-            return Err(anyhow!("you cannot set both --in-place and --stdout"));
         }
 
         Ok(())
