@@ -2,6 +2,12 @@
 
 ## NEXT - TBD
 
+- `--sort datetime-text` gave a date with no time the current time of day in the local time zone.
+  This made two copies of the same date compare as unequal, so `--check --reverse` could reject a
+  file with a repeated date. Now a date with no time is midnight UTC. A time with no date, or a year
+  and month with no day, got today's date filled in, so the order could change from one day to the
+  next. These are no longer treated as datetimes.
+
 ## 0.2.1 - 2026-09-07
 
 - Upgraded all crate dependencies. This includes some upgrades flagged by `cargo-audit` for `anyhow`

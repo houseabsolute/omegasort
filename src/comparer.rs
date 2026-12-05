@@ -1,7 +1,6 @@
 use crate::gitignore::GitignorePattern;
 use anyhow::Result;
-use chrono::{DateTime, Utc};
-use dateparser::DateTimeUtc;
+use chrono::{DateTime, NaiveTime, Utc};
 use icu_collator::Collator;
 use ipnet::IpNet;
 use lazy_regex::regex;
@@ -206,6 +205,12 @@ impl DatetimeTextComparer {
         }
     }
 
+    /// Returns the datetime a line holds, or `None` if it does not hold one.
+    ///
+    /// A date with no time zone is taken as UTC and a date with no time as midnight. Left to itself
+    /// the parser uses the local time zone and the current time of day, which makes the order
+    /// depend on the machine and on the moment each line is parsed, so two copies of one date would
+    /// not even compare as equal.
     fn datetime_from_str(str: &str) -> Option<DateTime<Utc>> {
         let datetime_text_re = regex!(
             r#"(?x)
@@ -215,15 +220,25 @@ impl DatetimeTextComparer {
             \z
         "#
         );
-        if let Some(caps) = datetime_text_re.captures(str) {
-            if let Some(dt_text) = caps.name("datetime") {
-                if let Ok(dt) = dt_text.as_str().parse::<DateTimeUtc>() {
-                    return Some(dt.0);
-                }
-            }
+        // The parser fills in today's date for a time with no date, and today's day for a year
+        // and month with no day. There is no option to turn that off, so we skip those formats
+        // here. Otherwise the order could change from one day to the next.
+        let partial_date_re = regex!(
+            r#"(?x)
+            \A
+            (?:
+                \d{1,2}:\d{2}
+            |
+                \d{4}\D\d{1,2}\z
+            )
+        "#
+        );
+        let caps = datetime_text_re.captures(str)?;
+        let dt_text = caps.name("datetime")?.as_str();
+        if partial_date_re.is_match(dt_text) {
+            return None;
         }
-
-        None
+        dateparser::parse_with(dt_text, &Utc, NaiveTime::MIN).ok()
     }
 }
 
@@ -560,6 +575,7 @@ mod test {
         NumberedTextComparer, PathComparer, PathType, TextComparer,
     };
     use crate::collation::collator_for_locale;
+    use std::cmp::Ordering;
     use test_case::test_case;
     use test_log::test;
 
@@ -620,6 +636,45 @@ mod test {
             };
             c.input.sort_by(|a, b| dtc.cmp(a, b).unwrap());
             assert_eq!(c.input, c.expect);
+        }
+    }
+
+    // A date with no time used to get the time of day at the moment it was parsed, so two copies
+    // of the same date compared as unequal, and which one came first depended on which was parsed
+    // first.
+    #[test]
+    fn datetime_text_comparer_gives_a_date_with_no_time_a_fixed_time() {
+        let dtc = datetime_text_comparer_without_locale();
+        assert_eq!(
+            dtc.cmp("2019-02-01", "2019-02-01").unwrap(),
+            Ordering::Equal,
+        );
+        assert_eq!(
+            dtc.cmp("2019-02-01", "2019-02-01T00:00:00Z").unwrap(),
+            Ordering::Equal,
+            "a date with no time is midnight UTC",
+        );
+        assert!(
+            dtc.is_ordered("2019-02-01", "2019-02-01", true).unwrap(),
+            "two copies of a date are in order when sorting in reverse",
+        );
+    }
+
+    // The parser fills in today's date for a time with no date, and today's day for a year and
+    // month with no day. Taking those as datetimes would make the order change from one day to the
+    // next, so they are lines without a datetime, which sort after lines with one.
+    #[test_case("12:30", "2030-01-01" ; "a time with no date")]
+    #[test_case("2021-02", "2030-01-01" ; "a year and month with no day")]
+    #[test_case("2021.02", "2030-01-01" ; "a year and month with a dot")]
+    fn datetime_text_comparer_does_not_take_a_partial_date_as_a_datetime(str1: &str, str2: &str) {
+        let dtc = datetime_text_comparer_without_locale();
+        assert_eq!(dtc.cmp(str1, str2).unwrap(), Ordering::Greater);
+    }
+
+    fn datetime_text_comparer_without_locale() -> DatetimeTextComparer {
+        DatetimeTextComparer {
+            collator: None,
+            case_insensitive: false,
         }
     }
 
@@ -986,13 +1041,15 @@ false
 ====
 datetime and dates
 ----
-2017-1-12T01:00:37
+2017-01-12T10:00:00-05:00
+2017-01-12T01:00:37Z
 1991-01-02
-2017-1-12T14:01:01
+2017-01-12T14:01:01Z
 ----
 1991-01-02
-2017-1-12T01:00:37
-2017-1-12T14:01:01
+2017-01-12T01:00:37Z
+2017-01-12T14:01:01Z
+2017-01-12T10:00:00-05:00
 ----
 false
 ";

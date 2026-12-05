@@ -94,6 +94,11 @@ That means that a string with both a date _and_ a time needs to be in a format l
 
 Lines should not have any leading space before the datetime.
 
+A date without a time, like "2019-08-27", is treated as midnight UTC.
+
+A time without a date, or a year and month without a day, is not treated as a datetime. A line that
+starts with one of these is sorted as a line without a datetime.
+
 This sorting method accepts the `--locale`, `--case-insensitive`, and `--reverse` flags.
 
 ### Path (`--sort path`)
