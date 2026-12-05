@@ -6,7 +6,7 @@ use ipnet::IpNet;
 use lazy_regex::regex;
 use log::debug;
 use std::cmp::Ordering;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use typed_path::{
     Utf8Component, Utf8Encoding, Utf8Path, Utf8UnixPath, Utf8WindowsComponent, Utf8WindowsPath,
 };
@@ -498,11 +498,9 @@ impl IpComparer {
     }
 
     fn parse_ip_address(addr: &str) -> Result<IpAddr> {
-        if addr.contains('.') {
-            Ok(IpAddr::V4(addr.parse::<Ipv4Addr>()?))
-        } else {
-            Ok(IpAddr::V6(addr.parse::<Ipv6Addr>()?))
-        }
+        // We let the parser work out which kind of address this is. Guessing from the text goes
+        // wrong for an IPv4-mapped IPv6 address like `::ffff:1.2.3.4`, which has a `.` in it.
+        Ok(addr.parse::<IpAddr>()?)
     }
 }
 
@@ -840,6 +838,14 @@ mod test {
             c.input.sort_by(|a, b| nc.cmp(a, b).unwrap());
             assert_eq!(c.input, c.expect);
         }
+    }
+
+    // An IPv4-mapped IPv6 address has a `.` in it, which used to send it to the IPv4 parser, so it
+    // could not be parsed at all.
+    #[test_case("::ffff:1.2.3.4", "::1", Ordering::Greater ; "two IPv6 addresses")]
+    #[test_case("1.2.3.4", "::ffff:1.2.3.4", Ordering::Less ; "IPv4 sorts before IPv6")]
+    fn ip_comparer_parses_ipv4_mapped_ipv6_addresses(str1: &str, str2: &str, expect: Ordering) {
+        assert_eq!(IpComparer.cmp(str1, str2).unwrap(), expect);
     }
 
     fn cases_from(cases_text: &'static str) -> Vec<Case> {

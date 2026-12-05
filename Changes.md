@@ -30,6 +30,7 @@
 - A file that used a lone `\r` as its line ending was read as a single line, so it was never sorted
   and `--check` always passed. Now its lines are split on `\r`. The exception is `--sort gitignore`,
   which never reorders such a file, because git reads it as a single pattern.
+- `--sort ip` could not parse an IPv4-mapped IPv6 address like `::ffff:1.2.3.4`.
 
 ## 0.2.1 - 2026-09-07
 
