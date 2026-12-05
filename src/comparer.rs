@@ -13,8 +13,19 @@ use typed_path::{
 
 pub(crate) trait Comparer {
     fn is_ordered(&self, str1: &str, str2: &str, reverse: bool) -> Result<bool> {
-        let ord = self.cmp(str1, str2)?;
+        let ord = self.cmp_lines(str1, str2)?;
         Ok(if reverse { ord.is_ge() } else { ord.is_le() })
+    }
+
+    /// Compares two lines with `cmp`, then breaks a tie between lines that are not the same text by
+    /// comparing their bytes. Sorting and `--check` both go through this.
+    ///
+    /// Without the tiebreak, lines that `cmp` calls equal, like `foo` and `Foo` when sorting
+    /// case-insensitively, stay in whatever order the file had them. Then the output depends on the
+    /// input order, and two copies of a line can end up with a different line between them, where
+    /// `--unique` cannot see that they are copies.
+    fn cmp_lines(&self, str1: &str, str2: &str) -> Result<Ordering> {
+        Ok(self.cmp(str1, str2)?.then_with(|| str1.cmp(str2)))
     }
 
     fn cmp(&self, str1: &str, str2: &str) -> Result<Ordering>;

@@ -209,7 +209,7 @@ impl Sorter {
         }
 
         let res = Mutex::new(Ok(()));
-        lines.par_sort_by(|a, b| match self.comparer.cmp(&a.line, &b.line) {
+        lines.par_sort_by(|a, b| match self.comparer.cmp_lines(&a.line, &b.line) {
             Ok(o) => o,
             Err(e) => {
                 // If there are multiple errors, only the last one will be
@@ -247,7 +247,7 @@ impl Sorter {
             if a.group != b.group {
                 return a.group.cmp(&b.group);
             }
-            match self.comparer.cmp(&a.line, &b.line) {
+            match self.comparer.cmp_lines(&a.line, &b.line) {
                 Ok(o) => o,
                 Err(e) => {
                     // If there are multiple errors, only the last one will be visible, but that's
@@ -268,6 +268,7 @@ mod test {
     use super::{Sorter, Strategy};
     use crate::{gitignore::Grouper, SortableLine};
     use anyhow::Result;
+    use test_case::test_case;
     use test_log::test;
 
     fn gitignore_lines(lines: &[&str]) -> Vec<SortableLine> {
@@ -351,6 +352,62 @@ mod test {
         );
 
         Ok(())
+    }
+
+    // Lines that the comparer calls equal but that are not the same text used to stay in the order
+    // they were in the file. That made the output depend on the input order, and it left copies of
+    // a line apart from each other, where `--unique` could not see them.
+    #[test_case(Strategy::Text, true, &["foo", "Foo", "foo"], &["Foo", "foo"] ; "case-insensitive text")]
+    #[test_case(Strategy::Path, false, &["a/b", "a//b", "a/b"], &["a//b", "a/b"] ; "paths with the same components")]
+    #[test_case(Strategy::Ip, false, &["::1", "0::1", "::1"], &["0::1", "::1"] ; "the same IP address written two ways")]
+    fn unique_removes_every_copy_of_a_line(
+        strategy: Strategy,
+        case_insensitive: bool,
+        input: &[&str],
+        expect: &[&str],
+    ) -> Result<()> {
+        let sorter = Sorter::new(strategy, None, true, case_insensitive, false, false)?;
+        let output = sorted(&sorter, input)?;
+        assert_eq!(output, expect);
+
+        let output = output.iter().map(String::as_str).collect::<Vec<_>>();
+        assert!(
+            sorter.lines_are_sorted(&numbered(&output))?,
+            "the sorted output passes --check",
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn case_insensitive_order_does_not_depend_on_the_input_order() -> Result<()> {
+        let sorter = Sorter::new(Strategy::Text, None, false, true, false, false)?;
+        assert_eq!(
+            sorted(&sorter, &["Foo", "foo"])?,
+            sorted(&sorter, &["foo", "Foo"])?,
+        );
+        assert!(
+            sorter.lines_are_sorted(&numbered(&["foo", "Foo"])).is_err(),
+            "--check rejects the order that sorting would change",
+        );
+
+        Ok(())
+    }
+
+    fn sorted(sorter: &Sorter, lines: &[&str]) -> Result<Vec<String>> {
+        Ok(sorter
+            .sort_lines(numbered(lines))?
+            .into_iter()
+            .map(|l| l.line)
+            .collect())
+    }
+
+    fn numbered(lines: &[&str]) -> Vec<SortableLine> {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| SortableLine::from_number_and_str((i + 1, l)))
+            .collect()
     }
 
     #[test]

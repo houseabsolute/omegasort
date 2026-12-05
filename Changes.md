@@ -16,6 +16,13 @@
   written two ways, like `1` and `1.0`. Now it does. It also treated two numbers as the same when
   they differed only past about 16 digits, like `9007199254740992` and `9007199254740993`. Now the
   numbers are compared exactly.
+- Lines that compare as equal but are not the same text, like `foo` and `Foo` with
+  `--case-insensitive` and no `--locale`, were left in the order they had in the file. This made the
+  output depend on the input order, and `--unique` could leave repeated lines behind. This also
+  affected `--sort path`, `--sort ip`, `--sort network`, and the text after the number or datetime
+  with `--sort numbered-text` and `--sort datetime-text`. Now these lines are sorted by their text.
+  This means `--check` can now fail on a file it used to accept, such as one with `foo` before `Foo`
+  when sorting case-insensitively.
 
 ## 0.2.1 - 2026-09-07
 
