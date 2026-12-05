@@ -85,10 +85,9 @@ fn main() {
         Err(e) => {
             if let Some(e) = e.downcast_ref::<clap::Error>() {
                 e.exit()
-            } else {
-                error!("{e}");
-                42
             }
+            error!("{e}");
+            42
         }
     };
     std::process::exit(status);

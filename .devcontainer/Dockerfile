@@ -1,4 +1,8 @@
-FROM rust:latest
+# Pinned rather than "latest" because a cached "latest" image can be far behind, and we need at
+# least 1.100 for cargo to honor the minimum publish age in .cargo/config.toml. Older cargo ignores
+# that setting without a warning. Bump this when a new stable comes out, so clippy here matches the
+# stable clippy that CI's lint job uses.
+FROM rust:1.100
 
 RUN apt-get update \
     && apt-get install -y curl git \
