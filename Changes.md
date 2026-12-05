@@ -12,6 +12,10 @@
   file with a repeated date. Now a date with no time is midnight UTC. A time with no date, or a year
   and month with no day, got today's date filled in, so the order could change from one day to the
   next. These are no longer treated as datetimes.
+- `--sort numbered-text` did not sort lines by their text when they started with the same number
+  written two ways, like `1` and `1.0`. Now it does. It also treated two numbers as the same when
+  they differed only past about 16 digits, like `9007199254740992` and `9007199254740993`. Now the
+  numbers are compared exactly.
 
 ## 0.2.1 - 2026-09-07
 

@@ -79,55 +79,18 @@ impl Comparer for NumberedTextComparer {
                 let num2 = num2.as_str();
 
                 debug!("  Both strings match the number regex: `{num1}` <=> `{num2}`");
-                if num1 == num2 {
-                    debug!("  The numbers are equal so the comparison will look at the rest of each string");
-                    return Ok(compare_two_strings(
-                        self.collator.as_ref(),
-                        self.case_insensitive,
-                        rest1.as_str(),
-                        rest2.as_str(),
-                    ));
+                let ord = compare_decimals(num1, num2);
+                if ord != Ordering::Equal {
+                    return Ok(ord);
                 }
-
-                let f1 = num1.parse::<f64>();
-                let f2 = num2.parse::<f64>();
-                debug!(
-                    "  Parsed numbers as: `{}` <=> `{}`",
-                    f1.as_ref().map_or_else(
-                        std::string::ToString::to_string,
-                        std::string::ToString::to_string
-                    ),
-                    f2.as_ref().map_or_else(
-                        std::string::ToString::to_string,
-                        std::string::ToString::to_string
-                    ),
-                );
-
-                match (f1, f2) {
-                    (Ok(f1), Ok(f2)) => {
-                        debug!("  Both strings start with valid numbers");
-                        Ok(f1.total_cmp(&f2))
-                    }
-                    (Ok(_), Err(_)) => {
-                        debug!("  Only the left side has a valid number ");
-                        Ok(Ordering::Less)
-                    }
-                    (Err(_), Ok(_)) => {
-                        debug!("  Only the right side has a valid number");
-                        Ok(Ordering::Greater)
-                    }
-                    (Err(_), Err(_)) => {
-                        debug!(
-                            "  Neither side has a valid number, comparing the values as strings"
-                        );
-                        Ok(compare_two_strings(
-                            self.collator.as_ref(),
-                            self.case_insensitive,
-                            str1,
-                            str2,
-                        ))
-                    }
-                }
+                // The same number can be written more than one way, like `1` and `1.0`.
+                debug!("  The numbers have the same value so the comparison will look at the rest of each string");
+                Ok(compare_two_strings(
+                    self.collator.as_ref(),
+                    self.case_insensitive,
+                    rest1.as_str(),
+                    rest2.as_str(),
+                ))
             }
             (Some(_), None) => {
                 debug!("  Only the left side matches the number regex ");
@@ -254,6 +217,31 @@ impl DatetimeTextComparer {
             .ok()
             .map(|dt| (dt, rest))
     }
+}
+
+/// Compares two numbers that are each written as digits, optionally followed by a `.` and more
+/// digits.
+///
+/// This compares the digits and never turns them into a float. Two different numbers can round to
+/// the same `f64`, like `9007199254740992` and `9007199254740993`. They would then count as the
+/// same number and be sorted by the text after them, which can put the larger one first.
+fn compare_decimals(num1: &str, num2: &str) -> Ordering {
+    let (int1, frac1) = decimal_parts(num1);
+    let (int2, frac2) = decimal_parts(num2);
+    // With the leading zeros gone, the integer with more digits is the larger one, and two with the
+    // same number of digits compare the same way as text and as numbers. With the trailing zeros
+    // gone, the same is true of two fractions whatever their lengths.
+    int1.len()
+        .cmp(&int2.len())
+        .then_with(|| int1.cmp(int2))
+        .then_with(|| frac1.cmp(frac2))
+}
+
+/// Splits a number into the digits before and after its `.`, without the leading zeros of the
+/// first part or the trailing zeros of the second. Those zeros do not change the number's value.
+fn decimal_parts(num: &str) -> (&str, &str) {
+    let (int, frac) = num.split_once('.').unwrap_or((num, ""));
+    (int.trim_start_matches('0'), frac.trim_end_matches('0'))
 }
 
 #[derive(PartialEq)]
@@ -633,6 +621,56 @@ mod test {
             c.input.sort_by(|a, b| ntc.cmp(a, b).unwrap());
             assert_eq!(c.input, c.expect);
         }
+    }
+
+    // `1.0` and `1` are the same number written two ways, so the text after them decides.
+    // Comparing the whole lines as text would put `1 b` first instead, since a space sorts before
+    // a `.`.
+    #[test_case("1.0 a", "1 b", Ordering::Less ; "a decimal and an integer")]
+    #[test_case("01 a", "1 b", Ordering::Less ; "a leading zero")]
+    #[test_case("1 b", "1.0 a", Ordering::Greater ; "the integer on the left")]
+    #[test_case("0 b", "0.00 a", Ordering::Greater ; "zero")]
+    #[test_case("1.50 b", "1.5 a", Ordering::Greater ; "a trailing zero")]
+    fn numbered_text_comparer_sorts_equal_numbers_by_the_text_after_them(
+        str1: &str,
+        str2: &str,
+        expect: Ordering,
+    ) {
+        let ntc = NumberedTextComparer {
+            collator: None,
+            case_insensitive: false,
+        };
+        assert_eq!(ntc.cmp(str1, str2).unwrap(), expect);
+    }
+
+    // The first pair rounds to the same `f64`, so parsing the numbers as floats would call them
+    // equal and sort these lines by the text after the number.
+    #[test_case("9007199254740992 b", "9007199254740993 a", Ordering::Less ; "integers past 2^53")]
+    #[test_case("0.10000000000000001 b", "0.1 a", Ordering::Greater ; "a long fraction")]
+    #[test_case("10 b", "9 a", Ordering::Greater ; "more digits")]
+    #[test_case("010 b", "9 a", Ordering::Greater ; "more digits after a leading zero")]
+    #[test_case("0.5 b", "0.49 a", Ordering::Greater ; "a shorter fraction that is larger")]
+    #[test_case("0.5 b", "0.51 a", Ordering::Less ; "a shorter fraction that is smaller")]
+    #[test_case("0.9 b", "1 a", Ordering::Less ; "a fraction and an integer")]
+    #[test_case("00 b", "0 a", Ordering::Greater ; "zeros of different lengths")]
+    fn numbered_text_comparer_compares_numbers_exactly(str1: &str, str2: &str, expect: Ordering) {
+        let ntc = NumberedTextComparer {
+            collator: None,
+            case_insensitive: false,
+        };
+        assert_eq!(ntc.cmp(str1, str2).unwrap(), expect);
+    }
+
+    // Numbers this long are infinity as an `f64`, so as floats they would all be the same number.
+    #[test]
+    fn numbered_text_comparer_compares_numbers_too_large_for_a_float() {
+        let ntc = NumberedTextComparer {
+            collator: None,
+            case_insensitive: false,
+        };
+        let smaller = format!("{}1 b", "9".repeat(400));
+        let larger = format!("{}2 a", "9".repeat(400));
+        assert_eq!(ntc.cmp(&smaller, &larger).unwrap(), Ordering::Less);
     }
 
     #[test]
