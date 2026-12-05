@@ -23,6 +23,8 @@
   with `--sort numbered-text` and `--sort datetime-text`. Now these lines are sorted by their text.
   This means `--check` can now fail on a file it used to accept, such as one with `foo` before `Foo`
   when sorting case-insensitively.
+- With `--comment-prefix`, a comment at the end of a file was deleted when the file was sorted. Now
+  it stays at the end.
 
 ## 0.2.1 - 2026-09-07
 

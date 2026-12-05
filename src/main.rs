@@ -327,9 +327,20 @@ impl SortableLine {
 /// A file's lines, plus the things about the file itself that have to survive sorting.
 struct FileContents {
     lines: Vec<SortableLine>,
+    /// A comment block at the end of the file. It has no line after it to travel with, so it stays
+    /// at the end.
+    trailing_comment: Option<Comment>,
     has_empty_lines: bool,
     line_ending: &'static str,
     has_bom: bool,
+}
+
+/// What `lines_from_reader` found in a file.
+#[derive(Debug, PartialEq)]
+struct ReadLines {
+    lines: Vec<SortableLine>,
+    trailing_comment: Option<Comment>,
+    has_empty_lines: bool,
 }
 
 fn read_lines<P: AsRef<Path>>(
@@ -343,9 +354,14 @@ fn read_lines<P: AsRef<Path>>(
         line_ending,
         has_bom,
     } = determine_line_ending(&mut f)?;
-    let (lines, has_empty_lines) = lines_from_reader(sort, comment_prefix, reader)?;
+    let ReadLines {
+        lines,
+        trailing_comment,
+        has_empty_lines,
+    } = lines_from_reader(sort, comment_prefix, reader)?;
     Ok(FileContents {
         lines,
+        trailing_comment,
         has_empty_lines,
         line_ending,
         has_bom,
@@ -356,11 +372,15 @@ fn lines_from_reader<R: Read>(
     sort: Strategy,
     comment_prefix: Option<&str>,
     read: R,
-) -> Result<(Vec<SortableLine>, bool)> {
+) -> Result<ReadLines> {
     if sort.keeps_file_structure() {
         // Nothing is dropped and nothing is an error, so there are never any unexpected empty lines
         // to report.
-        return Ok((grouped_lines_from_reader(read)?, false));
+        return Ok(ReadLines {
+            lines: grouped_lines_from_reader(read)?,
+            trailing_comment: None,
+            has_empty_lines: false,
+        });
     }
 
     let reader = BufReader::new(read);
@@ -404,7 +424,11 @@ fn lines_from_reader<R: Read>(
         last_line_was_empty = false;
         comment = None;
     }
-    Ok((lines, has_empty_lines))
+    Ok(ReadLines {
+        lines,
+        trailing_comment: comment,
+        has_empty_lines,
+    })
 }
 
 /// Reads a file whose own structure has to survive sorting. Every line is kept exactly as it was
@@ -444,6 +468,7 @@ fn hash_lines(lines: &[SortableLine]) -> u64 {
 fn write_lines_to_writer<W: Write>(contents: FileContents, out: &mut W) -> Result<()> {
     let FileContents {
         lines,
+        trailing_comment,
         line_ending,
         has_bom,
         ..
@@ -455,38 +480,59 @@ fn write_lines_to_writer<W: Write>(contents: FileContents, out: &mut W) -> Resul
     // next read would eat it, turning `<BOM>x` into `x`. Our own mark in front keeps the line's
     // where it belongs. Sorting alone cannot put that line first in a gitignore file, since a mark
     // makes it a fence, but `--unique` can drop every line above it.
-    if has_bom || first_line_written(&lines).starts_with('\u{feff}') {
+    if has_bom || first_line_written(&lines, trailing_comment.as_ref()).starts_with('\u{feff}') {
         bw.write_all(&UTF8_BOM)?;
     }
-    for (i, l) in lines.into_iter().enumerate() {
+    let mut is_first = true;
+    for l in lines {
         if let Some(comment) = l.comment {
-            // If the comment is the first thing in the file we don't preserve its leading empty
-            // line.
-            if comment.is_preceded_by_empty_line && i != 0 {
-                bw.write_all(line_ending.as_bytes())?;
-            }
-            for line in comment.lines {
-                bw.write_all(line.as_bytes())?;
-                bw.write_all(line_ending.as_bytes())?;
-            }
+            write_comment(&mut bw, comment, line_ending, is_first)?;
         }
         bw.write_all(l.line.as_bytes())?;
         bw.write_all(line_ending.as_bytes())?;
+        is_first = false;
+    }
+    if let Some(comment) = trailing_comment {
+        write_comment(&mut bw, comment, line_ending, is_first)?;
     }
 
     Ok(())
 }
 
-/// The first text that lands in the file, which is the first line's comment block when it has one.
-fn first_line_written(lines: &[SortableLine]) -> &str {
+/// The first text that lands in the file, which is the first line's comment block when it has one,
+/// or the trailing comment block when there are no lines.
+fn first_line_written<'a>(
+    lines: &'a [SortableLine],
+    trailing_comment: Option<&'a Comment>,
+) -> &'a str {
     let Some(first) = lines.first() else {
-        return "";
+        return trailing_comment
+            .and_then(|c| c.lines.first())
+            .map_or("", String::as_str);
     };
     first
         .comment
         .as_ref()
         .and_then(|c| c.lines.first())
         .unwrap_or(&first.line)
+}
+
+fn write_comment<W: Write>(
+    out: &mut W,
+    comment: Comment,
+    line_ending: &str,
+    is_first: bool,
+) -> Result<()> {
+    // If the comment is the first thing in the file we don't preserve its leading empty line.
+    if comment.is_preceded_by_empty_line && !is_first {
+        out.write_all(line_ending.as_bytes())?;
+    }
+    for line in comment.lines {
+        out.write_all(line.as_bytes())?;
+        out.write_all(line_ending.as_bytes())?;
+    }
+
+    Ok(())
 }
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -596,7 +642,7 @@ fn buf_find_str(needle: &str, haystack: &[u8]) -> Option<usize> {
 mod test {
     use crate::{CheckError, Cli};
 
-    use super::{Comment, FileContents, LineEndingChain, LineKind, SortableLine};
+    use super::{Comment, FileContents, LineEndingChain, LineKind, ReadLines, SortableLine};
     use crate::sorter::Strategy;
     use anyhow::Result;
     use std::{
@@ -683,7 +729,7 @@ baz
             .map(|l| format!("{l}\n"))
             .join("");
         assert_eq!(
-            super::lines_from_reader(Strategy::Text, None, lines.trim().as_bytes())?,
+            lines_and_empties(None, lines.trim().as_bytes())?,
             (
                 [(1, "foo"), (2, "bar"), (3, "baz"), (4, "quux")]
                     .into_iter()
@@ -697,7 +743,7 @@ baz
             .map(|l| format!("{l}\n"))
             .join("");
         assert_eq!(
-            super::lines_from_reader(Strategy::Text, None, lines.trim().as_bytes())?,
+            lines_and_empties(None, lines.trim().as_bytes())?,
             (
                 [(1, "foo"), (3, "bar"), (5, "baz"), (6, "quux")]
                     .into_iter()
@@ -709,7 +755,7 @@ baz
         );
 
         assert_eq!(
-            super::lines_from_reader(Strategy::Text, None, WITH_COMMENTS.trim_start().as_bytes())?,
+            lines_and_empties(None, WITH_COMMENTS.trim_start().as_bytes())?,
             (
                 vec![
                     SortableLine {
@@ -760,11 +806,7 @@ baz
         );
 
         assert_eq!(
-            super::lines_from_reader(
-                Strategy::Text,
-                Some("#"),
-                WITH_COMMENTS.trim_start().as_bytes()
-            )?,
+            lines_and_empties(Some("#"), WITH_COMMENTS.trim_start().as_bytes())?,
             (
                 vec![
                     SortableLine {
@@ -809,15 +851,14 @@ baz
         Ok(())
     }
 
-    /// These tests only vary the lines and the BOM, so the rest of a `FileContents` is filled in
-    /// with values that do not affect what is written.
-    fn contents(lines: Vec<SortableLine>, has_bom: bool) -> FileContents {
-        FileContents {
-            lines,
-            has_empty_lines: false,
-            line_ending: "\n",
-            has_bom,
-        }
+    // Reads text lines, checking that nothing was left over as a trailing comment.
+    fn lines_and_empties(
+        comment_prefix: Option<&str>,
+        input: &[u8],
+    ) -> Result<(Vec<SortableLine>, bool)> {
+        let read = super::lines_from_reader(Strategy::Text, comment_prefix, input)?;
+        assert_eq!(read.trailing_comment, None, "no trailing comment");
+        Ok((read.lines, read.has_empty_lines))
     }
 
     #[test_case(WITH_COMMENTS ; "comments are kept where they are")]
@@ -825,7 +866,8 @@ baz
     fn write_lines_to_writer(content: &str) -> Result<()> {
         let content = content.trim_start();
         let mut buf = vec![];
-        let (lines, _) = super::lines_from_reader(Strategy::Text, Some("#"), content.as_bytes())?;
+        let ReadLines { lines, .. } =
+            super::lines_from_reader(Strategy::Text, Some("#"), content.as_bytes())?;
         super::write_lines_to_writer(contents(lines, false), &mut buf)?;
         assert_eq!(unsafe { String::from_utf8_unchecked(buf) }, content);
 
@@ -835,7 +877,8 @@ baz
     #[test]
     fn write_lines_to_writer_and_boms() -> Result<()> {
         let mut buf = vec![];
-        let (lines, _) = super::lines_from_reader(Strategy::Text, None, "a\nb\n".as_bytes())?;
+        let ReadLines { lines, .. } =
+            super::lines_from_reader(Strategy::Text, None, "a\nb\n".as_bytes())?;
         super::write_lines_to_writer(contents(lines, true), &mut buf)?;
         assert_eq!(
             unsafe { String::from_utf8_unchecked(buf) },
@@ -844,7 +887,7 @@ baz
         );
 
         let mut buf = vec![];
-        let (lines, _) =
+        let ReadLines { lines, .. } =
             super::lines_from_reader(Strategy::Text, None, "\u{feff}a\nb\n".as_bytes())?;
         super::write_lines_to_writer(contents(lines, false), &mut buf)?;
         assert_eq!(
@@ -855,7 +898,7 @@ baz
         );
 
         let mut buf = vec![];
-        let (lines, _) =
+        let ReadLines { lines, .. } =
             super::lines_from_reader(Strategy::Text, None, "\u{feff}a\nb\n".as_bytes())?;
         super::write_lines_to_writer(contents(lines, true), &mut buf)?;
         assert_eq!(
@@ -865,6 +908,18 @@ baz
         );
 
         Ok(())
+    }
+
+    /// These tests only vary the lines and the BOM, so the rest of a `FileContents` is filled in
+    /// with values that do not affect what is written.
+    fn contents(lines: Vec<SortableLine>, has_bom: bool) -> FileContents {
+        FileContents {
+            lines,
+            trailing_comment: None,
+            has_empty_lines: false,
+            line_ending: "\n",
+            has_bom,
+        }
     }
 
     #[test]
@@ -1083,6 +1138,20 @@ baz
         Cli::new_from_args(args)?.execute()?;
 
         Ok(read_to_string(filename)?)
+    }
+
+    // A comment block is kept by attaching it to the line after it, and one at the end of the file
+    // has no line after it. It used to be dropped.
+    #[test_case("b\na\n# end\n", "a\nb\n# end\n" ; "a comment at the end")]
+    #[test_case("b\na\n\n# end\n# more\n", "a\nb\n\n# end\n# more\n" ; "a comment block at the end after a blank line")]
+    #[test_case("# only\n", "# only\n" ; "a file of nothing but a comment")]
+    fn a_comment_at_the_end_of_the_file_is_kept(input: &str, expect: &str) -> Result<()> {
+        assert_eq!(
+            sorted_in_place("text", &["--comment-prefix", "#"], input)?,
+            expect,
+        );
+
+        Ok(())
     }
 
     // A file with no line ending in it holds at most one line, so there is nothing in it to
