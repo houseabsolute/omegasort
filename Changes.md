@@ -4,9 +4,7 @@
 
 - `--sort datetime-text` did not recognize a datetime when text came after it on the same line, so
   those lines were sorted as plain text. Now the datetime is parsed, and lines with the same
-  datetime are sorted by the text after it. Note that a date the parser does not recognize, like
-  `2019-8-27`, is still not a datetime, so a line starting with one now sorts after the lines that
-  start with a recognized datetime.
+  datetime are sorted by the text after it.
 - `--sort datetime-text` gave a date with no time the current time of day in the local time zone.
   This made two copies of the same date compare as unequal, so `--check --reverse` could reject a
   file with a repeated date. Now a date with no time is midnight UTC. A time with no date, or a year
@@ -34,8 +32,22 @@
 - Fixed several places where the docs did not match the code. The file argument is required, not
   optional. `--comment-prefix` ignores leading whitespace before the prefix. And `--check` also
   fails on duplicate lines with `--unique`, and on empty lines that are not followed by a comment.
-  The `--sort datetime-text` docs also gave an example datetime with no time zone, which the parser
-  does not recognize.
+  The `--sort datetime-text` docs also gave an example datetime with no time zone, which was not
+  recognized.
+- `--sort datetime-text` now uses [jiff](https://docs.rs/jiff) to parse datetimes, instead of
+  `dateparser`, and the README lists the formats it recognizes. These are now recognized and were
+  not before: a datetime with no offset, which is treated as UTC; a space instead of the `T` between
+  the date and time; an offset with no colon, like `+0200`; a space before the offset, like
+  `19:13:16 +0200`; a time zone name, like `[America/Chicago]`; ISO 8601 with no separators, like
+  `20190827T191316Z` or `20190827`; a date with no zero padding, like `2019-8-27`; and RFC 2822
+  datetimes, like `Tue, 27 Aug 2019 19:13:16 +0000`. Also, `2019-08-27T19` used to be treated as
+  midnight, and now it is 19:00.
+
+  Some formats are no longer recognized: plain numbers, which were taken as Unix timestamps; dates
+  with the month first, like `8/27/2019`, where the parser had to guess whether the month or the day
+  came first; dates with a month name, like `2019-Aug-27`; fractional seconds with more than 9
+  digits; and datetimes after `9999-12-30T22:00:00Z`. A line that starts with one of these now sorts
+  as a line without a datetime.
 
 ## 0.2.1 - 2026-09-07
 

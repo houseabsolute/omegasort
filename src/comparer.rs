@@ -1,9 +1,14 @@
 use crate::gitignore::GitignorePattern;
 use anyhow::Result;
-use chrono::{DateTime, NaiveTime, Utc};
 use icu_collator::Collator;
 use ipnet::IpNet;
-use lazy_regex::regex;
+use jiff::{
+    civil::{Date, Time},
+    fmt::{rfc2822, temporal},
+    tz::Offset,
+    Timestamp,
+};
+use lazy_regex::{regex, regex_captures, regex_is_match};
 use log::debug;
 use std::cmp::Ordering;
 use std::net::IpAddr;
@@ -192,42 +197,146 @@ impl DatetimeTextComparer {
     /// Returns the datetime a line starts with and the text after it, or `None` if the line does
     /// not start with a datetime.
     ///
-    /// A date with no time zone is taken as UTC and a date with no time as midnight. Left to itself
-    /// the parser uses the local time zone and the current time of day, which makes the order
-    /// depend on the machine and on the moment each line is parsed, so two copies of one date would
-    /// not even compare as equal.
-    fn datetime_from_str(str: &str) -> Option<(DateTime<Utc>, &str)> {
-        let datetime_text_re = regex!(
-            r#"(?x)
-            \A
-            (?P<datetime>\d\S+)
-            (?:\s+(?P<rest>.*))?
-            \z
-        "#
-        );
-        // The parser fills in today's date for a time with no date, and today's day for a year
-        // and month with no day. There is no option to turn that off, so we skip those formats
-        // here. Otherwise the order could change from one day to the next.
-        let partial_date_re = regex!(
-            r#"(?x)
-            \A
-            (?:
-                \d{1,2}:\d{2}
-            |
-                \d{4}\D\d{1,2}\z
-            )
-        "#
-        );
-        let caps = datetime_text_re.captures(str)?;
-        let dt_text = caps.name("datetime")?.as_str();
-        if partial_date_re.is_match(dt_text) {
+    /// We try a date and time before a date alone, so that a line like "2019-08-27 19:13:16 a"
+    /// gets its time and not just its date.
+    fn datetime_from_str(str: &str) -> Option<(Timestamp, &str)> {
+        // RFC 2822 is 6 words with the day of the week, or 5 without it. We try 5 first because
+        // RFC 2822 allows a comment in parentheses after the datetime. With 6 first, the "(b)" in
+        // "27 Aug 2019 21:13:16 +0200 (b) x" would be taken as that comment and left out of the
+        // text after the datetime. Trying 5 first is safe because the first 5 words of a datetime
+        // that has a day of the week do not include the offset, so they never parse.
+        for words in [5, 6] {
+            if let Some((dt_text, rest)) = split_words(str, words) {
+                if let Some(ts) = Self::parse_rfc2822(dt_text) {
+                    return Some((ts, rest));
+                }
+            }
+        }
+
+        let (date_text, after_date) = split_words(str, 1)?;
+        if let Some(found) = Self::date_and_time_from_str(date_text, after_date) {
+            return Some(found);
+        }
+        if let Some(found) = Self::datetime_and_offset_from_str(date_text, after_date) {
+            return Some(found);
+        }
+
+        Self::parse_rfc3339(date_text)
+            .or_else(|| Self::parse_loose_date(date_text))
+            .map(|ts| (ts, after_date))
+    }
+
+    fn parse_rfc2822(dt_text: &str) -> Option<Timestamp> {
+        static PARSER: rfc2822::DateTimeParser = rfc2822::DateTimeParser::new();
+        // RFC 2822 allows a single letter as a time zone, and jiff reads every one of them as UTC.
+        // Without this check, the "b" in "27 Aug 2019 19:13:16 b apple" would be taken as the
+        // time zone and left out of the text after the datetime.
+        if regex_is_match!(r"\s[A-Za-z]\z", dt_text) {
             return None;
         }
-        let rest = caps.name("rest").map_or("", |r| r.as_str());
-        dateparser::parse_with(dt_text, &Utc, NaiveTime::MIN)
-            .ok()
-            .map(|dt| (dt, rest))
+        PARSER.parse_timestamp(dt_text).ok()
     }
+
+    /// Parses a date and a time with whitespace between them instead of a `T`, like
+    /// "2019-08-27 19:13:16".
+    fn date_and_time_from_str<'a>(
+        date_text: &str,
+        after_date: &'a str,
+    ) -> Option<(Timestamp, &'a str)> {
+        let (time_text, rest) = split_words(after_date, 1)?;
+        // Without this check, a line like "2019-08-27 10 apples" would be read as 10:00, and
+        // "2019-08-27 10-05:00" as 10:00 at an offset of -05:00.
+        if !regex_is_match!(r"\A\d{2}:\d{2}", time_text) {
+            return None;
+        }
+        // jiff only takes a single space here, but a tab or two spaces mean the same thing.
+        let dt_text = format!("{date_text} {time_text}");
+        Self::datetime_and_offset_from_str(&dt_text, rest)
+            .or_else(|| Self::parse_rfc3339(&dt_text).map(|ts| (ts, rest)))
+    }
+
+    /// Parses a datetime that has whitespace before its offset, like "2019-08-27 21:13:16 +0200".
+    /// This is what `git log --date=iso` and `date '+%F %T %z'` print. `after_dt` is the text
+    /// after `dt_text`, and its first word is the offset if it looks like one.
+    ///
+    /// If `dt_text` already has an offset or a time zone name, or has no time, then it does not
+    /// parse with the offset added, and the word is left as part of the text after the datetime.
+    /// A time zone name can come right after the offset, like "+0200[Europe/Berlin]".
+    fn datetime_and_offset_from_str<'a>(
+        dt_text: &str,
+        after_dt: &'a str,
+    ) -> Option<(Timestamp, &'a str)> {
+        let (offset_text, rest) = split_words(after_dt, 1)?;
+        // The minutes are required here, though they are not when there is no whitespace. A word
+        // like "-05" on its own is too likely to be a number that starts the text.
+        if !regex_is_match!(r"\A[+-][0-9]{2}:?[0-9]{2}(\[[^\]]+\])?\z", offset_text) {
+            return None;
+        }
+        Self::parse_rfc3339(&format!("{dt_text}{offset_text}")).map(|ts| (ts, rest))
+    }
+
+    /// Parses RFC 3339 and the rest of the ISO 8601 forms that jiff knows. A datetime with no
+    /// offset or time zone name is taken as UTC, and a date with no time as midnight. If we used
+    /// the local time zone, the order would depend on the machine that does the sorting.
+    fn parse_rfc3339(dt_text: &str) -> Option<Timestamp> {
+        static PARSER: temporal::DateTimeParser = temporal::DateTimeParser::new();
+        let pieces = PARSER.parse_pieces(dt_text).ok()?;
+        if pieces.time_zone_annotation().is_some() {
+            // This rejects an offset that does not match the named time zone, since we cannot
+            // know which of the two is right.
+            return PARSER
+                .parse_zoned_datetime(dt_text)
+                .ok()
+                .map(|zdt| zdt.timestamp());
+        }
+        let dt = pieces
+            .date()
+            .to_datetime(pieces.time().unwrap_or(Time::midnight()));
+        pieces
+            .to_numeric_offset()
+            .unwrap_or(Offset::UTC)
+            .to_timestamp(dt)
+            .ok()
+    }
+
+    /// Parses a date that starts with a 4-digit year and uses `-`, `/`, or `.` between its parts,
+    /// with or without zero padding, like "2019-8-7" or "2019/08/07". jiff only parses the padded
+    /// form with dashes. We require the year first so that there is no guessing about whether a
+    /// date is month first or day first.
+    fn parse_loose_date(dt_text: &str) -> Option<Timestamp> {
+        let (_, year, sep1, month, sep2, day) =
+            regex_captures!(r"\A(\d{4})([-/.])(\d{1,2})([-/.])(\d{1,2})\z", dt_text)?;
+        // A date that mixes separators, like "2019-08/27", is more likely a typo than a date.
+        if sep1 != sep2 {
+            return None;
+        }
+        let date = Date::new(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?).ok()?;
+        Offset::UTC
+            .to_timestamp(date.to_datetime(Time::midnight()))
+            .ok()
+    }
+}
+
+/// Returns the first `count` words of `str`, and the text after them without the whitespace that
+/// starts it. Returns `None` if `str` starts with whitespace or has fewer than `count` words.
+fn split_words(str: &str, count: usize) -> Option<(&str, &str)> {
+    let mut end = 0;
+    for i in 0..count {
+        let remaining = &str[end..];
+        let word_start = if i == 0 {
+            remaining
+        } else {
+            remaining.trim_start()
+        };
+        let word_len = word_start
+            .find(char::is_whitespace)
+            .unwrap_or(word_start.len());
+        if word_len == 0 {
+            return None;
+        }
+        end += remaining.len() - word_start.len() + word_len;
+    }
+    Some((&str[..end], str[end..].trim_start()))
 }
 
 /// Compares two numbers that are each written as digits, optionally followed by a `.` and more
@@ -746,16 +855,183 @@ mod test {
         );
     }
 
-    // The parser fills in today's date for a time with no date, and today's day for a year and
-    // month with no day. Taking those as datetimes would make the order change from one day to the
-    // next, so they are lines without a datetime, which sort after lines with one.
+    // Each pair is the same instant written two ways, with the same text after it, so they compare
+    // as equal only if the first one is parsed. If it is not, it is a line without a datetime and
+    // sorts after the second one.
+    #[test_case("2019-08-27T19:13:16", "2019-08-27T19:13:16Z" ; "no time zone")]
+    #[test_case("2019-08-27 19:13:16", "2019-08-27T19:13:16Z" ; "a space between date and time")]
+    #[test_case("2019-08-27 19:13", "2019-08-27T19:13:00Z" ; "a space and no seconds")]
+    #[test_case("2019-08-27\t19:13:16", "2019-08-27T19:13:16Z" ; "a tab between date and time")]
+    #[test_case("2019-08-27  19:13:16", "2019-08-27T19:13:16Z" ; "two spaces between date and time")]
+    #[test_case(
+        "2019-08-27\u{a0}19:13:16",
+        "2019-08-27T19:13:16Z" ;
+        "a no-break space between date and time"
+    )]
+    #[test_case("2019-08-27T21:13:16+02:00", "2019-08-27T19:13:16Z" ; "an offset with a colon")]
+    #[test_case("2019-08-27 21:13:16 +0200", "2019-08-27T19:13:16Z" ; "a space before the offset")]
+    #[test_case(
+        "2019-08-27 21:13:16 +02:00",
+        "2019-08-27T19:13:16Z" ;
+        "a space before an offset with a colon"
+    )]
+    #[test_case(
+        "2019-08-27T14:13:16\t-0500",
+        "2019-08-27T19:13:16Z" ;
+        "a T and a tab before the offset"
+    )]
+    #[test_case(
+        "2019-08-27 21:13:16 +0200[Europe/Berlin]",
+        "2019-08-27T19:13:16Z" ;
+        "a space before an offset and a time zone name"
+    )]
+    #[test_case("2019-08-27T21 +0200", "2019-08-27T19:00:00Z" ; "only an hour and then an offset")]
+    #[test_case("2019-08-27T19", "2019-08-27T19:00:00Z" ; "only an hour")]
+    #[test_case("2019-08-27T19:13:16.000Z", "2019-08-27T19:13:16Z" ; "fractional seconds")]
+    #[test_case("2019-08-27T21:13:16+0200", "2019-08-27T19:13:16Z" ; "an offset with no colon")]
+    #[test_case(
+        "2019-08-27T14:13:16-05:00[America/Chicago]",
+        "2019-08-27T19:13:16Z" ;
+        "an offset and a time zone name"
+    )]
+    #[test_case(
+        "2019-08-27T14:13:16[America/Chicago]",
+        "2019-08-27T19:13:16Z" ;
+        "a time zone name with no offset"
+    )]
+    #[test_case("20190827T191316Z", "2019-08-27T19:13:16Z" ; "the basic format with no separators")]
+    #[test_case("2019-8-27", "2019-08-27T00:00:00Z" ; "a date with no zero padding")]
+    #[test_case("2019/08/27", "2019-08-27T00:00:00Z" ; "a date with slashes")]
+    #[test_case("2019/8/7", "2019-08-07T00:00:00Z" ; "a date with slashes and no zero padding")]
+    #[test_case("2019.08.27", "2019-08-27T00:00:00Z" ; "a date with dots")]
+    #[test_case("2019.8.27", "2019-08-27T00:00:00Z" ; "a date with dots and no zero padding")]
+    #[test_case("20190827", "2019-08-27T00:00:00Z" ; "a date with no separators")]
+    #[test_case(
+        "Tue, 27 Aug 2019 19:13:16 +0000",
+        "2019-08-27T19:13:16Z" ;
+        "RFC 2822"
+    )]
+    #[test_case(
+        "27 Aug 2019 21:13:16 +0200",
+        "2019-08-27T19:13:16Z" ;
+        "RFC 2822 with no day of the week"
+    )]
+    fn datetime_text_comparer_parses_format(datetime: &str, same_datetime_in_rfc3339: &str) {
+        let dtc = datetime_text_comparer_without_locale();
+        assert_eq!(
+            dtc.cmp(
+                &format!("{datetime} rest"),
+                &format!("{same_datetime_in_rfc3339} rest")
+            )
+            .unwrap(),
+            Ordering::Equal,
+        );
+    }
+
+    // A date followed by a word that is not a time must not take the word as the time. If it did,
+    // these lines would be after 05:00 and sort after the 05:00 line.
+    #[test_case("2019-08-27 10 apples" ; "a number")]
+    #[test_case("2019-08-27 10-05:00 apples" ; "a number and an offset")]
+    #[test_case("2019-08-27 10+05:00 apples" ; "a number and a positive offset")]
+    fn datetime_text_comparer_does_not_take_a_word_after_a_date_as_the_time(line: &str) {
+        let dtc = datetime_text_comparer_without_locale();
+        assert_eq!(
+            dtc.cmp(line, "2019-08-27T05:00:00Z a").unwrap(),
+            Ordering::Less,
+        );
+    }
+
+    // The text after a datetime is compared on its own, so these are equal only if the datetime
+    // and the text after it are split in the right place.
+    #[test_case("Tue, 27 Aug 2019 19:13:16 +0000 a b", "2019-08-27T19:13:16Z a b" ; "RFC 2822")]
+    #[test_case("2019-08-27\t19:13:16\ta b", "2019-08-27T19:13:16Z a b" ; "a tab")]
+    #[test_case(
+        "27 Aug 2019 21:13:16 +0200 (b) x",
+        "2019-08-27T19:13:16Z (b) x" ;
+        "RFC 2822 with no day of the week and then a word in parentheses"
+    )]
+    #[test_case(
+        "Tue, 27 Aug 2019 19:13:16 +0000 (b) x",
+        "2019-08-27T19:13:16Z (b) x" ;
+        "RFC 2822 and then a word in parentheses"
+    )]
+    #[test_case(
+        "2019-08-27 21:13:16 +0200 a b",
+        "2019-08-27T19:13:16Z a b" ;
+        "a space before the offset"
+    )]
+    #[test_case(
+        "2019-08-27T21:13:16 +02:00 a b",
+        "2019-08-27T19:13:16Z a b" ;
+        "a T and a space before the offset"
+    )]
+    #[test_case(
+        "2019-08-27 19:13:16 +9999 a",
+        "2019-08-27T19:13:16Z +9999 a" ;
+        "a word that looks like an offset but is out of range"
+    )]
+    #[test_case(
+        "2019-08-27 19:13:16 -05 apples",
+        "2019-08-27T19:13:16Z -05 apples" ;
+        "a word that looks like an offset with no minutes"
+    )]
+    #[test_case(
+        "2019-08-27 19:13:16Z +0200 a",
+        "2019-08-27T19:13:16Z +0200 a" ;
+        "a word that looks like an offset after a datetime that has one"
+    )]
+    #[test_case(
+        "2019-08-27T14:13:16[America/Chicago] +0200 a",
+        "2019-08-27T19:13:16Z +0200 a" ;
+        "a word that looks like an offset after a time zone name"
+    )]
+    #[test_case(
+        "2019-08-27 +0200 a",
+        "2019-08-27T00:00:00Z +0200 a" ;
+        "a word that looks like an offset after a date with no time"
+    )]
+    fn datetime_text_comparer_splits_the_text_after_a_datetime(str1: &str, str2: &str) {
+        let dtc = datetime_text_comparer_without_locale();
+        assert_eq!(dtc.cmp(str1, str2).unwrap(), Ordering::Equal);
+    }
+
+    // A time with no date or a year and month with no day would need today's date or day filled
+    // in, which would make the order change from one day to the next. So these are lines without a
+    // datetime, which sort after lines with one. So are dates that do not exist, and dates whose
+    // order of month and day we would have to guess.
     #[test_case("12:30 b", "2030-01-01 a" ; "a time with no date")]
     #[test_case("12:30:00 +02:00 b", "2030-01-01 a" ; "a time and time zone with no date")]
     #[test_case("2021-02 b", "2030-01-01 a" ; "a year and month with no day")]
     #[test_case("2021.02 b", "2030-01-01 a" ; "a year and month with a dot")]
-    // The parser does not recognize this, so it is not a datetime either.
-    #[test_case("2017-1-12 b", "2030-01-01 a" ; "a date with no zero padding")]
-    fn datetime_text_comparer_does_not_take_a_partial_date_as_a_datetime(str1: &str, str2: &str) {
+    #[test_case("2019-02-30 b", "2030-01-01 a" ; "a day that does not exist")]
+    #[test_case("2019/13/01 b", "2030-01-01 a" ; "a month that does not exist")]
+    #[test_case("201-08-27 b", "2030-01-01 a" ; "a year with three digits")]
+    #[test_case("2019-08/27 b", "2030-01-01 a" ; "a date with mixed separators")]
+    #[test_case("8/27/2019 b", "2030-01-01 a" ; "a date with the month first")]
+    #[test_case(
+        "2019-08-27T19:13:16+09:00[America/Chicago] b",
+        "2030-01-01 a" ;
+        "an offset that does not match the time zone name"
+    )]
+    #[test_case(
+        "2019-08-27T19:13:16[Nowhere/Fake] b",
+        "2030-01-01 a" ;
+        "an unknown time zone name"
+    )]
+    #[test_case(
+        "Tue, 27 Aug 2019 19:13:16 b apple",
+        "2030-01-01 a" ;
+        "RFC 2822 with no offset and then a single letter"
+    )]
+    #[test_case(
+        "Wed, 27 Aug 2019 19:13:16 +0000 b",
+        "2030-01-01 a" ;
+        "RFC 2822 with the wrong day of the week"
+    )]
+    fn datetime_text_comparer_does_not_take_a_partial_or_invalid_date_as_a_datetime(
+        str1: &str,
+        str2: &str,
+    ) {
         let dtc = datetime_text_comparer_without_locale();
         assert_eq!(dtc.cmp(str1, str2).unwrap(), Ordering::Greater);
     }
