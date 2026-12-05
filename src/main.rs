@@ -386,31 +386,38 @@ fn lines_from_reader<R: Read>(
     let reader = BufReader::new(read);
     let mut lines = vec![];
     let mut comment: Option<Comment> = None;
-    let mut last_line_was_empty = false;
+    // How many empty lines came right before the current line.
+    let mut empty_lines = 0;
     let mut has_empty_lines = false;
 
     for (i, line) in reader.lines().enumerate() {
         let line = line?;
         if line.is_empty() {
-            last_line_was_empty = true;
+            empty_lines += 1;
             continue;
         }
 
         if comment_prefix.is_some() && line.trim().starts_with(comment_prefix.unwrap()) {
             if let Some(ref mut comment) = comment {
+                // Blank lines between two comment lines are part of the comment block. Without
+                // this they would be lost, and the line after the block would be flagged as
+                // following an unexpected empty line.
+                comment
+                    .lines
+                    .extend(std::iter::repeat_n(String::new(), empty_lines));
                 comment.lines.push(line);
             } else {
                 comment = Some(Comment {
                     lines: vec![line],
-                    is_preceded_by_empty_line: last_line_was_empty,
+                    is_preceded_by_empty_line: empty_lines > 0,
                 });
-                last_line_was_empty = false;
             }
+            empty_lines = 0;
             continue;
         }
 
         // The last line was empty and this current line is not a comment.
-        if last_line_was_empty {
+        if empty_lines > 0 {
             has_empty_lines = true;
         }
 
@@ -421,7 +428,7 @@ fn lines_from_reader<R: Read>(
             group: 0,
             kind: LineKind::Sortable,
         });
-        last_line_was_empty = false;
+        empty_lines = 0;
         comment = None;
     }
     Ok(ReadLines {
@@ -1149,6 +1156,33 @@ baz
         assert_eq!(
             sorted_in_place("text", &["--comment-prefix", "#"], input)?,
             expect,
+        );
+
+        Ok(())
+    }
+
+    // A blank line inside a comment block is part of the block, so it is kept, and it is not an
+    // unexpected empty line for `--check`.
+    #[test]
+    fn a_blank_line_between_comment_lines_is_kept() -> Result<()> {
+        let input = "z\n# a\n\n# b\nfoo\n";
+        assert_eq!(
+            sorted_in_place("text", &["--comment-prefix", "#"], input)?,
+            "# a\n\n# b\nfoo\nz\n",
+        );
+        assert_eq!(
+            sorted_in_place("text", &["--comment-prefix", "#"], "z\n# a\n\n\n# b\nfoo\n")?,
+            "# a\n\n\n# b\nfoo\nz\n",
+            "every blank line in the block is kept, since --check accepts them all",
+        );
+        assert_eq!(
+            sorted_in_place(
+                "text",
+                &["--comment-prefix", "#", "--check"],
+                "# a\n\n# b\nfoo\n"
+            )?,
+            "# a\n\n# b\nfoo\n",
+            "--check passes",
         );
 
         Ok(())

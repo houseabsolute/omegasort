@@ -25,6 +25,8 @@
   when sorting case-insensitively.
 - With `--comment-prefix`, a comment at the end of a file was deleted when the file was sorted. Now
   it stays at the end.
+- With `--comment-prefix`, empty lines between two comment lines were deleted when the file was
+  sorted, and `--check` rejected the file. Now the empty lines are kept as part of the comment.
 
 ## 0.2.1 - 2026-09-07
 
