@@ -27,6 +27,9 @@
   it stays at the end.
 - With `--comment-prefix`, empty lines between two comment lines were deleted when the file was
   sorted, and `--check` rejected the file. Now the empty lines are kept as part of the comment.
+- A file that used a lone `\r` as its line ending was read as a single line, so it was never sorted
+  and `--check` always passed. Now its lines are split on `\r`. The exception is `--sort gitignore`,
+  which never reorders such a file, because git reads it as a single pattern.
 
 ## 0.2.1 - 2026-09-07
 

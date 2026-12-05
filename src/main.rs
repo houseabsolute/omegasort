@@ -18,7 +18,7 @@ use std::{
     ffi::OsString,
     fs::{copy, File},
     hash::{Hash, Hasher},
-    io::{stdout, BufRead, BufReader, BufWriter, Chain, Cursor, Read, Write},
+    io::{self, stdout, BufRead, BufReader, BufWriter, Chain, Cursor, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -354,11 +354,20 @@ fn read_lines<P: AsRef<Path>>(
         line_ending,
         has_bom,
     } = determine_line_ending(&mut f)?;
+    // Git only splits a gitignore file on `\n`, so one that uses a lone `\r` is a single pattern to
+    // git, and `grouped_lines_from_reader` reads it as a single line. Writing a `\r` after that
+    // line would change the pattern, since git only drops one `\r` from the end of a line. A `\n`
+    // after it does not change the pattern.
+    let line_ending = if sort.keeps_file_structure() && line_ending == "\r" {
+        DEFAULT_LINE_ENDING
+    } else {
+        line_ending
+    };
     let ReadLines {
         lines,
         trailing_comment,
         has_empty_lines,
-    } = lines_from_reader(sort, comment_prefix, reader)?;
+    } = lines_from_reader(sort, comment_prefix, reader, line_ending)?;
     Ok(FileContents {
         lines,
         trailing_comment,
@@ -372,6 +381,7 @@ fn lines_from_reader<R: Read>(
     sort: Strategy,
     comment_prefix: Option<&str>,
     read: R,
+    line_ending: &str,
 ) -> Result<ReadLines> {
     if sort.keeps_file_structure() {
         // Nothing is dropped and nothing is an error, so there are never any unexpected empty lines
@@ -383,14 +393,13 @@ fn lines_from_reader<R: Read>(
         });
     }
 
-    let reader = BufReader::new(read);
     let mut lines = vec![];
     let mut comment: Option<Comment> = None;
     // How many empty lines came right before the current line.
     let mut empty_lines = 0;
     let mut has_empty_lines = false;
 
-    for (i, line) in reader.lines().enumerate() {
+    for (i, line) in lines_of(read, line_ending).enumerate() {
         let line = line?;
         if line.is_empty() {
             empty_lines += 1;
@@ -441,12 +450,16 @@ fn lines_from_reader<R: Read>(
 /// Reads a file whose own structure has to survive sorting. Every line is kept exactly as it was
 /// read, including blank lines and comments, and each is tagged with the group it may be sorted
 /// within.
+///
+/// The lines are always split on `\n`, whatever the file's line ending is, because that is what
+/// git does. To git, a gitignore file that uses a lone `\r` is a single pattern with `\r`s in it.
+/// Splitting that file on `\r` and sorting the pieces would change the pattern, so it stays one
+/// line here and there is nothing in it to reorder.
 fn grouped_lines_from_reader<R: Read>(read: R) -> Result<Vec<SortableLine>> {
-    let reader = BufReader::new(read);
     let mut grouper = Grouper::default();
     let mut lines = vec![];
 
-    for (i, line) in reader.lines().enumerate() {
+    for (i, line) in BufReader::new(read).lines().enumerate() {
         let line = line?;
         let (group, kind) = grouper.next(&line);
         lines.push(SortableLine {
@@ -459,6 +472,27 @@ fn grouped_lines_from_reader<R: Read>(read: R) -> Result<Vec<SortableLine>> {
     }
 
     Ok(lines)
+}
+
+/// Splits what `read` holds into lines that end with `line_ending`.
+///
+/// `BufRead::lines` splits on `\n` and takes off a `\r` in front of it, which covers files that end
+/// their lines with `\n` or `\r\n`. But it would read a file that ends its lines with a lone `\r`
+/// as one long line, so that file gets split on the `\r` instead.
+fn lines_of<'a, R: Read + 'a>(
+    read: R,
+    line_ending: &str,
+) -> Box<dyn Iterator<Item = io::Result<String>> + 'a> {
+    let reader = BufReader::new(read);
+    if line_ending == "\r" {
+        Box::new(reader.split(b'\r').map(|line| {
+            line.and_then(|bytes| {
+                String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            })
+        }))
+    } else {
+        Box::new(reader.lines())
+    }
 }
 
 // Doing the uniqueness check here lets us avoid iterating over the lines yet
@@ -863,7 +897,7 @@ baz
         comment_prefix: Option<&str>,
         input: &[u8],
     ) -> Result<(Vec<SortableLine>, bool)> {
-        let read = super::lines_from_reader(Strategy::Text, comment_prefix, input)?;
+        let read = super::lines_from_reader(Strategy::Text, comment_prefix, input, "\n")?;
         assert_eq!(read.trailing_comment, None, "no trailing comment");
         Ok((read.lines, read.has_empty_lines))
     }
@@ -874,7 +908,7 @@ baz
         let content = content.trim_start();
         let mut buf = vec![];
         let ReadLines { lines, .. } =
-            super::lines_from_reader(Strategy::Text, Some("#"), content.as_bytes())?;
+            super::lines_from_reader(Strategy::Text, Some("#"), content.as_bytes(), "\n")?;
         super::write_lines_to_writer(contents(lines, false), &mut buf)?;
         assert_eq!(unsafe { String::from_utf8_unchecked(buf) }, content);
 
@@ -885,7 +919,7 @@ baz
     fn write_lines_to_writer_and_boms() -> Result<()> {
         let mut buf = vec![];
         let ReadLines { lines, .. } =
-            super::lines_from_reader(Strategy::Text, None, "a\nb\n".as_bytes())?;
+            super::lines_from_reader(Strategy::Text, None, "a\nb\n".as_bytes(), "\n")?;
         super::write_lines_to_writer(contents(lines, true), &mut buf)?;
         assert_eq!(
             unsafe { String::from_utf8_unchecked(buf) },
@@ -895,7 +929,7 @@ baz
 
         let mut buf = vec![];
         let ReadLines { lines, .. } =
-            super::lines_from_reader(Strategy::Text, None, "\u{feff}a\nb\n".as_bytes())?;
+            super::lines_from_reader(Strategy::Text, None, "\u{feff}a\nb\n".as_bytes(), "\n")?;
         super::write_lines_to_writer(contents(lines, false), &mut buf)?;
         assert_eq!(
             unsafe { String::from_utf8_unchecked(buf) },
@@ -906,7 +940,7 @@ baz
 
         let mut buf = vec![];
         let ReadLines { lines, .. } =
-            super::lines_from_reader(Strategy::Text, None, "\u{feff}a\nb\n".as_bytes())?;
+            super::lines_from_reader(Strategy::Text, None, "\u{feff}a\nb\n".as_bytes(), "\n")?;
         super::write_lines_to_writer(contents(lines, true), &mut buf)?;
         assert_eq!(
             unsafe { String::from_utf8_unchecked(buf) },
@@ -1145,6 +1179,70 @@ baz
         Cli::new_from_args(args)?.execute()?;
 
         Ok(read_to_string(filename)?)
+    }
+
+    // Reading used to split lines on `\n` alone, so a file that ends its lines with a lone `\r` was
+    // one long line. It was never sorted, `--check` always passed, and writing it out added an
+    // extra `\r` at the end.
+    #[test_case("text", &[], "b\ra\r", "a\rb\r" ; "text")]
+    #[test_case("text", &["--comment-prefix", "#"], "b\r# c\ra\r", "# c\ra\rb\r" ; "text with comments")]
+    fn a_file_with_lone_cr_line_endings_is_sorted(
+        strategy: &str,
+        extra: &[&str],
+        input: &str,
+        expect: &str,
+    ) -> Result<()> {
+        assert_eq!(sorted_in_place(strategy, extra, input)?, expect);
+
+        let mut check = extra.to_vec();
+        check.push("--check");
+        assert!(
+            sorted_in_place(strategy, &check, input).is_err(),
+            "--check fails on the unsorted file",
+        );
+        assert_eq!(
+            sorted_in_place(strategy, &check, expect)?,
+            expect,
+            "--check passes on the sorted file",
+        );
+
+        Ok(())
+    }
+
+    // Git only splits a gitignore file on `\n`, so to git this file is one pattern. Sorting its
+    // pieces would change what that pattern is.
+    #[test]
+    fn a_gitignore_file_with_lone_cr_line_endings_is_left_alone() -> Result<()> {
+        let input = "b\ra\r";
+        assert_eq!(sorted_in_place("gitignore", &[], input)?, input);
+        assert_eq!(
+            sorted_in_place("gitignore", &["--unique"], "a\ra\r")?,
+            "a\ra\r",
+            "--unique does not see two lines either",
+        );
+        assert_eq!(
+            sorted_in_place("gitignore", &["--check"], input)?,
+            input,
+            "--check passes, since there is only one line",
+        );
+
+        // `--stdout` is the only way such a file is written out, since it is never reordered.
+        for content in ["b\ra\r", "\u{feff}b\ra\r"] {
+            let td = tempdir()?;
+            let mut filename = td.path().to_path_buf();
+            filename.push("input.txt");
+            write(&filename, content)?;
+            let contents = super::read_lines(&filename, Strategy::Gitignore, None)?;
+            let mut buf = vec![];
+            super::write_lines_to_writer(contents, &mut buf)?;
+            assert_eq!(
+                String::from_utf8(buf)?,
+                format!("{content}\n"),
+                "written out, the line is followed by a newline and not by another carriage return",
+            );
+        }
+
+        Ok(())
     }
 
     // A comment block is kept by attaching it to the line after it, and one at the end of the file
