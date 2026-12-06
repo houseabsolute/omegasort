@@ -644,26 +644,27 @@ fn determine_line_ending(file: &mut File) -> Result<LineEndingChain<'_>> {
 /// have read so far.
 ///
 /// The order matters. A file that ends its lines with `\r\n` also contains `\n`, and one that ends
-/// them with either also contains bytes we would call a lone `\r` if we looked for that first. Lone
-/// `\r` comes last because it is the guess that does the most damage when it is wrong: reading
-/// splits lines on `\n` alone, so joining a file back together with `\r` would run every line into
-/// one.
+/// them with either also contains bytes we would call a lone `\r` if we looked for that first.
 ///
-/// A lone `\r` at the very end of the buffer is not an answer yet, because the next byte we have
-/// not read may be a `\n` that makes it a `\r\n`.
+/// A lone `\r` is only an answer once the whole file has been read without finding a `\n`. Before
+/// that, a `\r` may be the first half of a `\r\n` that straddles two reads, or a stray `\r` in a
+/// file whose first `\n` we have not reached yet. Guessing `\r` for that file would split it on
+/// its stray `\r` and leave its real lines unsorted.
 ///
-/// Only `buf[search_from..]` is searched. Skipping the rest is safe because the caller only moves
-/// `search_from` forward over bytes that have already been searched without an answer, and it
-/// leaves enough overlap for a line ending that straddles two reads.
+/// Only `buf[search_from..]` is searched for the endings that have a `\n`. Skipping the rest is
+/// safe because the caller only moves `search_from` forward over bytes that have already been
+/// searched without an answer, and it leaves enough overlap for a line ending that straddles two
+/// reads. The search for a lone `\r` covers all of `buf`, since it has not been done before.
 fn line_ending_in(buf: &[u8], search_from: usize, at_eof: bool) -> Option<&'static str> {
     for le in LINE_ENDINGS {
-        let Some(pos) = buf_find_str(le, &buf[search_from..]) else {
-            continue;
+        let found = if le == "\r" {
+            at_eof && buf_find_str(le, buf).is_some()
+        } else {
+            buf_find_str(le, &buf[search_from..]).is_some()
         };
-        if le == "\r" && !at_eof && pos + search_from == buf.len() - 1 {
-            return None;
+        if found {
+            return Some(le);
         }
-        return Some(le);
     }
     None
 }
@@ -985,6 +986,12 @@ baz
         cr_at_end_of_file.push_str(&"x".repeat(super::READ_CHUNK_SIZE - 2));
         cr_at_end_of_file.push('\r');
 
+        // The same goes for a stray `\r` when the first `\n` only shows up on a later read. The
+        // `\r` is all the first read has, but it still must not be taken as the answer.
+        let mut stray_cr_before_late_lf = String::from("a\rb");
+        stray_cr_before_late_lf.push_str(&"x".repeat(super::READ_CHUNK_SIZE));
+        stray_cr_before_late_lf.push_str("\nzebra\napple\n");
+
         // The third element is whether the file starts with a BOM, which `determine_line_ending`
         // reports so that it can be written back later.
         let tests: &[(&str, &str, bool)] = &[
@@ -1020,9 +1027,10 @@ baz
                 "\n",
                 false,
             ),
-            // A stray `\r` inside a line does not make this a `\r`-terminated file. Joining it back
-            // together with `\r` would run every line into one, so `\n` has to win.
+            // A stray `\r` inside a line does not make this a `\r`-terminated file. Splitting it on
+            // that `\r` would leave its real lines unsorted, so `\n` has to win.
             ("a\rb\nc\n", "\n", false),
+            (stray_cr_before_late_lf.as_str(), "\n", false),
             ("", "\n", false),
             ("\u{feff}", "\n", true),
             // The line ending can sit past the first read. We keep reading until we find one
@@ -1353,6 +1361,23 @@ baz
             read_to_string(&filename)?,
             format!("apple\r\n{long_line}\r\nzebra\r\n"),
             "the file keeps its CRLF line endings and its three lines",
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_stray_cr_does_not_make_a_file_one_that_uses_a_lone_cr() -> Result<()> {
+        // The first read has a `\r` and no `\n`, since the first line is longer than one read.
+        // Taking that `\r` as the line ending would split the file there and leave the lines that
+        // end with `\n` unsorted.
+        let long_line = format!("y\r{}", "y".repeat(super::READ_CHUNK_SIZE));
+        let content = format!("{long_line}\nzebra\napple\n");
+
+        assert_eq!(
+            sorted_in_place("text", &[], &content)?,
+            format!("apple\n{long_line}\nzebra\n"),
+            "the file keeps its LF line endings and its three lines",
         );
 
         Ok(())
