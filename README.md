@@ -79,6 +79,10 @@ non-numeric text.
 Lines should not have any leading space before the number. The number can either be an integer
 (including 0) or a simple float (no scientific notation).
 
+The number can be negative. A `-` only counts as a minus sign when a digit comes right after it, so
+`-5 apples` starts with a number but `- 5 apples` and `-foo` do not. A leading `+` is not treated as
+part of a number.
+
 The lines will be sorted numerically first. If two lines have the same number they will be sorted by
 text as above.
 
