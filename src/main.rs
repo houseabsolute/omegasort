@@ -195,6 +195,12 @@ impl Cli {
             ));
         }
 
+        // Every line starts with an empty string, so an empty prefix would make every line a
+        // comment and leave nothing to sort.
+        if self.comment_prefix.as_deref() == Some("") {
+            return Err(anyhow!("the comment prefix cannot be an empty string"));
+        }
+
         if self.comment_prefix.is_some() && self.sort.keeps_file_structure() {
             return Err(anyhow!(
                 "you cannot set a comment prefix when sorting {:?}, because comments are part of the format and are always left where they are",
@@ -1081,6 +1087,14 @@ baz
         args.extend(extra.iter().map(ToString::to_string));
         args.push(String::from("ignored.txt"));
         Cli::new_from_args(args)?.validate_args()
+    }
+
+    #[test]
+    fn an_empty_comment_prefix_is_rejected() -> Result<()> {
+        let cli = Cli::new_from_args(["omegasort", "--sort", "text", "--comment-prefix", "", "f"])?;
+        assert!(cli.validate_args().is_err());
+
+        Ok(())
     }
 
     #[test_case(&["--reverse"] ; "reverse")]
