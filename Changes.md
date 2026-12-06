@@ -2,6 +2,8 @@
 
 ## NEXT - TBD
 
+## 0.3.0 - 2026-12-06
+
 - `--sort datetime-text` did not recognize a datetime when text came after it on the same line, so
   those lines were sorted as plain text. Now the datetime is parsed, and lines with the same
   datetime are sorted by the text after it.
