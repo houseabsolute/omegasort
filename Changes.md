@@ -14,6 +14,10 @@
   written two ways, like `1` and `1.0`. Now it does. It also treated two numbers as the same when
   they differed only past about 16 digits, like `9007199254740992` and `9007199254740993`. Now the
   numbers are compared exactly.
+- `--sort numbered-text` now handles negative numbers. A line that starts with a `-` and then a
+  digit, like `-5 apples`, used to count as a line with no number, so it sorted as text after all
+  the numbered lines. Now it sorts by its value, before zero and the positive numbers. This means
+  `--check` can now fail on a file it used to accept.
 - Lines that compare as equal but are not the same text, like `foo` and `Foo` with
   `--case-insensitive` and no `--locale`, were left in the order they had in the file. This made the
   output depend on the input order, and `--unique` could leave repeated lines behind. This also

@@ -73,6 +73,7 @@ impl Comparer for NumberedTextComparer {
             r#"(?x)
             \A
             (?P<number>
+                -?
                 [0-9]+
                 (?:\.[0-9]+)?
             )?
@@ -339,29 +340,48 @@ fn split_words(str: &str, count: usize) -> Option<(&str, &str)> {
     Some((&str[..end], str[end..].trim_start()))
 }
 
-/// Compares two numbers that are each written as digits, optionally followed by a `.` and more
-/// digits.
+/// Compares two numbers that are each written as an optional `-`, then digits, optionally followed
+/// by a `.` and more digits.
 ///
 /// This compares the digits and never turns them into a float. Two different numbers can round to
 /// the same `f64`, like `9007199254740992` and `9007199254740993`. They would then count as the
 /// same number and be sorted by the text after them, which can put the larger one first.
 fn compare_decimals(num1: &str, num2: &str) -> Ordering {
-    let (int1, frac1) = decimal_parts(num1);
-    let (int2, frac2) = decimal_parts(num2);
+    let (negative1, int1, frac1) = decimal_parts(num1);
+    let (negative2, int2, frac2) = decimal_parts(num2);
     // With the leading zeros gone, the integer with more digits is the larger one, and two with the
     // same number of digits compare the same way as text and as numbers. With the trailing zeros
     // gone, the same is true of two fractions whatever their lengths.
-    int1.len()
-        .cmp(&int2.len())
-        .then_with(|| int1.cmp(int2))
-        .then_with(|| frac1.cmp(frac2))
+    let magnitudes = || {
+        int1.len()
+            .cmp(&int2.len())
+            .then_with(|| int1.cmp(int2))
+            .then_with(|| frac1.cmp(frac2))
+    };
+    match (negative1, negative2) {
+        (false, false) => magnitudes(),
+        // The negative number further from zero is the smaller one.
+        (true, true) => magnitudes().reverse(),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+    }
 }
 
-/// Splits a number into the digits before and after its `.`, without the leading zeros of the
-/// first part or the trailing zeros of the second. Those zeros do not change the number's value.
-fn decimal_parts(num: &str) -> (&str, &str) {
-    let (int, frac) = num.split_once('.').unwrap_or((num, ""));
-    (int.trim_start_matches('0'), frac.trim_end_matches('0'))
+/// Splits a number into whether it is negative and the digits before and after its `.`, without
+/// the leading zeros of the first part or the trailing zeros of the second. Those zeros do not
+/// change the number's value.
+///
+/// A zero is never negative, so that `-0` and `0` are the same number.
+fn decimal_parts(num: &str) -> (bool, &str, &str) {
+    let (has_minus, digits) = match num.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, num),
+    };
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    let int = int.trim_start_matches('0');
+    let frac = frac.trim_end_matches('0');
+    let is_zero = int.is_empty() && frac.is_empty();
+    (has_minus && !is_zero, int, frac)
 }
 
 #[derive(PartialEq)]
@@ -777,6 +797,43 @@ mod test {
             case_insensitive: false,
         };
         assert_eq!(ntc.cmp(str1, str2).unwrap(), expect);
+    }
+
+    #[test_case("-5 b", "3 a", Ordering::Less ; "a negative and a positive")]
+    #[test_case("3 b", "-5 a", Ordering::Greater ; "a positive and a negative")]
+    #[test_case("-10 b", "-9 a", Ordering::Less ; "the negative with more digits is smaller")]
+    #[test_case("-2 b", "-10 a", Ordering::Greater ; "the negative with fewer digits is larger")]
+    #[test_case("-0.5 b", "-0.49 a", Ordering::Less ; "negative fractions")]
+    #[test_case("-0.5 b", "0 a", Ordering::Less ; "a negative fraction and zero")]
+    #[test_case("-1 b", "-1.0 a", Ordering::Greater ; "the same negative written two ways")]
+    #[test_case("-0 b", "0 a", Ordering::Greater ; "negative zero is zero")]
+    #[test_case("-0.00 a", "0 b", Ordering::Less ; "negative zero with a fraction is zero")]
+    #[test_case("-0 b", "-1 a", Ordering::Greater ; "negative zero and a negative")]
+    #[test_case("-0 a", "0 a", Ordering::Equal ; "negative zero with the same text")]
+    #[test_case("-007 a", "-7 b", Ordering::Less ; "a negative with leading zeros")]
+    #[test_case("-9007199254740993 b", "-9007199254740992 a", Ordering::Less ; "past 2^53")]
+    fn numbered_text_comparer_handles_negative_numbers(str1: &str, str2: &str, expect: Ordering) {
+        let ntc = NumberedTextComparer {
+            collator: None,
+            case_insensitive: false,
+        };
+        assert_eq!(ntc.cmp(str1, str2).unwrap(), expect);
+    }
+
+    // A `-` only makes a number when a digit comes right after it. Lines like a Markdown list item
+    // or a command line flag are text, so they sort after every line with a number.
+    #[test_case("- 5 a", "100 b" ; "a minus then a space")]
+    #[test_case("-foo", "100 b" ; "a minus then a letter")]
+    #[test_case("--5 a", "100 b" ; "two minus signs")]
+    #[test_case("-.5 a", "100 b" ; "a minus then a dot")]
+    #[test_case("+5 a", "100 b" ; "a plus sign")]
+    fn numbered_text_comparer_needs_a_digit_right_after_the_minus(text: &str, numbered: &str) {
+        let ntc = NumberedTextComparer {
+            collator: None,
+            case_insensitive: false,
+        };
+        assert_eq!(ntc.cmp(text, numbered).unwrap(), Ordering::Greater);
+        assert_eq!(ntc.cmp(numbered, text).unwrap(), Ordering::Less);
     }
 
     // Numbers this long are infinity as an `f64`, so as floats they would all be the same number.
@@ -1333,6 +1390,26 @@ numbered text with decimal numbers
 1.00 - hello
 10.1 - x
 27.2314 - bar
+----
+false
+====
+numbered text with negative numbers
+----
+3 c
+-2 b
+- not a number
+0 zero
+-10 a
+-2.5 d
+10 e
+----
+-10 a
+-2.5 d
+-2 b
+0 zero
+3 c
+10 e
+- not a number
 ----
 false
 ";
