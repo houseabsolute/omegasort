@@ -68,7 +68,7 @@ trap 'rm -f "$log"' EXIT
 # True while the CLI is stuck waiting for a start event it will never see.
 is_stuck() {
     [ "$(($(date +%s) - $(stat -c %Y "$log")))" -ge "$idle_timeout" ] &&
-        tail -n 1 "$log" | grep -q 'Container started$'
+        grep -q 'Container started$' <<<"$(tail -n 1 "$log")"
 }
 
 for attempt in $(seq 1 "$max_attempts"); do
