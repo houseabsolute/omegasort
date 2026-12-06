@@ -4,8 +4,14 @@ passthrough = ["GITHUB_TOKEN"]
 # workaround for https://github.com/cross-rs/cross/issues/1345
 [target.x86_64-unknown-netbsd]
 pre-build = [
+    # cross runs these lines as one script and does not stop when one of them fails. Without this, a
+    # failed download only shows up much later as a link error about a missing libexecinfo.
+    "set -e",
     "mkdir -p /tmp/netbsd",
-    "curl https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-9.2/amd64/binary/sets/base.tar.xz -O",
+    # Without --fail, curl saves the server's error page as if it were the tarball. With it, curl
+    # prints the HTTP status and exits with an error. --retry covers errors that go away on their
+    # own, like a 503 or a timeout.
+    "curl --fail --show-error --location --retry 3 https://archive.netbsd.org/pub/NetBSD-archive/NetBSD-9.2/amd64/binary/sets/base.tar.xz -O",
     "tar -C /tmp/netbsd -xJf base.tar.xz",
     "cp /tmp/netbsd/usr/lib/libexecinfo.so /usr/local/x86_64-unknown-netbsd/lib",
     "rm base.tar.xz",
