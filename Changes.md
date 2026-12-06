@@ -28,6 +28,10 @@
 - A file that used a lone `\r` as its line ending was read as a single line, so it was never sorted
   and `--check` always passed. Now its lines are split on `\r`. The exception is `--sort gitignore`,
   which never reorders such a file, because git reads it as a single pattern.
+- A file with `\n` line endings could be taken for one that uses a lone `\r`. This happened when the
+  file had a stray `\r` in its first line and that line was longer than 2,048 bytes. Sorting it
+  replaced every `\n` with a `\r`. Now a file is only treated as using a lone `\r` when it has no
+  `\n` at all.
 - `--sort ip` could not parse an IPv4-mapped IPv6 address like `::ffff:1.2.3.4`.
 - Fixed several places where the docs did not match the code. The file argument is required, not
   optional. `--comment-prefix` ignores leading whitespace before the prefix. And `--check` also
